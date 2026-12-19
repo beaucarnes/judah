@@ -8,14 +8,16 @@ import {
   SHOP_ITEMS,
   TOOLS,
 } from './data/gameData';
+import { INGREDIENTS, STAND_TEMPLATE_MAP } from './data/standData';
 import { GameStateManager } from './core/GameStateManager';
 import { audioEngine } from './core/AudioEngine';
 import { WorldManager } from './world/WorldManager';
 import { HUDManager, formatMoney } from './ui/HUDManager';
 import { ModalManager } from './ui/ModalManager';
+import { CookingModal } from './ui/CookingModal';
 import { MobileControls } from './ui/MobileControls';
 import { EndingPlayer } from './endings/EndingPlayer';
-import type { BuildingId, Dimension, EndingId, ToolId, WorldInteractable } from './types/game';
+import type { BuildingId, Dimension, EndingId, StandStyle, ToolId, WorldInteractable } from './types/game';
 
 function bootstrap(): void {
   const canvasContainer = document.getElementById('canvas-container');
@@ -47,7 +49,84 @@ function bootstrap(): void {
 
   let hud!: HUDManager;
   let modals!: ModalManager;
+  let cookingModal!: CookingModal;
   let world!: WorldManager;
+
+  const isAnyModalOpen = () => modals.isOpen() || cookingModal.isOpen();
+  const isTypingAnywhere = () => {
+    const el = document.activeElement as HTMLElement | null;
+    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')) {
+      return true;
+    }
+    return modals.isTypingInInput();
+  };
+
+  const confirmStandPlacement = () => {
+    const info = world.stands.getPlacementInfo();
+    if (!info) return;
+    const placed = game.placeStand(
+      info.template.name,
+      info.template.style,
+      info.template.emoji,
+      info.x,
+      info.z,
+      info.rotationY,
+      info.template.cost,
+      info.template.customBusinessId
+    );
+    if (!placed) {
+      hud.showToast(
+        '💸 Not Enough Cash!',
+        `You need ${formatMoney(info.template.cost)} to build ${info.template.name}.`,
+        '#f59e0b'
+      );
+      return;
+    }
+    world.stands.cancelPlacement();
+    hud.setPlacementMode(false);
+    audioEngine.playVictoryFanfare();
+    hud.showToast(
+      `${placed.emoji} ${placed.name} Opened!`,
+      'Neighborhood customers are walking over right now! Walk up to them and press E to cook & serve!',
+      '#22c55e'
+    );
+  };
+
+  const cancelStandPlacement = () => {
+    world.stands.cancelPlacement();
+    hud.setPlacementMode(false);
+  };
+
+  const startStandPlacement = (name: string, style: StandStyle, emoji: string, customBusinessId?: string) => {
+    const tpl = STAND_TEMPLATE_MAP[style];
+    // Make the player's very first stand FREE so they can build & serve right away!
+    const cost = game.getState().placedStands.length === 0 ? 0 : tpl.cost;
+    if (game.getState().money < cost) {
+      hud.showToast(
+        '💸 Need More Cash!',
+        `A ${tpl.defaultName} costs ${formatMoney(cost)} (you have ${formatMoney(game.getState().money)}).`,
+        '#f59e0b'
+      );
+      return;
+    }
+    if (world.getDimension() !== 'overworld') {
+      world.exitToOverworld();
+    }
+    modals.close();
+    cookingModal.close();
+    world.stands.startPlacement({ name, style, emoji, cost, customBusinessId });
+    hud.setPlacementMode(true, `${emoji} ${name}`, {
+      onRotateLeft: () => world.stands.rotatePreview(Math.PI / 6),
+      onRotateRight: () => world.stands.rotatePreview(-Math.PI / 6),
+      onConfirm: () => confirmStandPlacement(),
+      onCancel: () => cancelStandPlacement(),
+    });
+    hud.showToast(
+      `📍 Place ${name}!`,
+      'Walk anywhere in the neighborhood or city, rotate with Q/R, and press E or Click to build!',
+      '#38bdf8'
+    );
+  };
 
   const triggerEndingPlayback = (endingId: EndingId) => {
     const def = ENDING_MAP[endingId];
@@ -109,12 +188,16 @@ function bootstrap(): void {
       );
     },
     onSyndicateAmbush: (_attackerName: string) => {
-      if (modals.isOpen() || endingPlayer.isPlaying()) return;
+      if (isAnyModalOpen() || endingPlayer.isPlaying() || world.stands.isPlacing()) return;
       audioEngine.playAlarm();
       modals.openSyndicateAmbush();
     },
     onCanvasClick: () => {
-      if (modals.isOpen() || endingPlayer.isPlaying()) return;
+      if (isAnyModalOpen() || endingPlayer.isPlaying()) return;
+      if (world.stands.isPlacing()) {
+        confirmStandPlacement();
+        return;
+      }
       performWork(1);
     },
   });
@@ -128,9 +211,37 @@ function bootstrap(): void {
   };
 
   const handleInteract = (item: WorldInteractable | null): void => {
-    if (!item || modals.isOpen() || endingPlayer.isPlaying()) return;
+    if (world.stands.isPlacing()) {
+      confirmStandPlacement();
+      return;
+    }
+    if (!item || isAnyModalOpen() || endingPlayer.isPlaying()) return;
 
     switch (item.type) {
+      case 'serve_customer': {
+        if (item.standId && item.orderId) {
+          const stand = game.getState().placedStands.find((s) => s.id === item.standId);
+          const order = world.stands.getOrderById(item.orderId);
+          if (stand && order) {
+            audioEngine.playEnterBuilding();
+            cookingModal.openOrder(stand, order);
+          }
+        }
+        break;
+      }
+
+      case 'stand_register':
+      case 'stand_restock': {
+        if (item.standId) {
+          const stand = game.getState().placedStands.find((s) => s.id === item.standId);
+          if (stand) {
+            audioEngine.playEnterBuilding();
+            cookingModal.openStandHub(stand);
+          }
+        }
+        break;
+      }
+
       case 'enter_building':
         if (item.buildingId) {
           audioEngine.playEnterBuilding();
@@ -372,10 +483,26 @@ function bootstrap(): void {
       }
     },
     onInteractClick: () => handleInteract(world.getNearestInteractable()),
-    onOpenBusinesses: () => modals.openBusinesses(),
-    onOpenShop: () => modals.openShop('upgrade'),
-    onOpenEndings: () => modals.openEndings(),
-    onOpenSettings: () => modals.openSettings(),
+    onOpenBusinesses: () => {
+      cookingModal.close();
+      modals.openBusinesses();
+    },
+    onOpenShop: () => {
+      cookingModal.close();
+      modals.openShop('upgrade');
+    },
+    onOpenEndings: () => {
+      cookingModal.close();
+      modals.openEndings();
+    },
+    onOpenSettings: () => {
+      cookingModal.close();
+      modals.openSettings();
+    },
+    onOpenStandCreator: () => {
+      modals.close();
+      cookingModal.openStandCreator();
+    },
     onToggleSound: () => {
       const next = !game.getState().soundEnabled;
       game.setSoundEnabled(next);
@@ -544,21 +671,117 @@ function bootstrap(): void {
     }
   );
 
+  // Cooking & Stand Creator Modal (dedicated container so ModalManager never clears it)
+  const cookingRoot = document.createElement('div');
+  cookingRoot.id = 'cooking-modal-root';
+  document.getElementById('game-root')?.appendChild(cookingRoot);
+
+  cookingModal = new CookingModal(
+    cookingRoot,
+    {
+      getState: () => game.getState(),
+      getStandUpgradeCost: (standId) => {
+        const s = game.getState().placedStands.find((st) => st.id === standId);
+        return s ? game.getStandUpgradeCost(s) : 0;
+      },
+      getStandNextOrder: (standId) => {
+        return world.stands.getActiveOrders().find((o) => o.standId === standId) ?? null;
+      },
+      onServeOrder: (standId, orderId, selectedIngredients) => {
+        const order = world.stands.getOrderById(orderId);
+        if (!order) {
+          return { success: false, perfect: false, reward: 0, tip: 0, newRating: 3.5, message: 'Customer already left!' };
+        }
+        const patienceRatio = order.maxPatienceSec > 0 ? order.patienceSec / order.maxPatienceSec : 0.5;
+        const res = game.completeCustomerOrder(
+          standId,
+          selectedIngredients,
+          order.requiredIngredients,
+          order.reward,
+          patienceRatio
+        );
+        world.stands.markOrderServed(orderId);
+        audioEngine.playCash();
+        hud.spawnFloatingCash(`+${formatMoney(res.earned + res.tip)} ORDER!`, res.accuracy >= 0.99 ? '#facc15' : '#4ade80');
+        return {
+          success: true,
+          perfect: res.accuracy >= 0.99,
+          reward: res.earned,
+          tip: res.tip,
+          newRating: res.newRating,
+          message: res.accuracy >= 0.99 ? 'Perfect Recipe! Huge Tip!' : 'Tasty Order Served!',
+        };
+      },
+      onBuyIngredientPack: (ingredientId) => {
+        const ok = game.buyIngredientPack(ingredientId);
+        if (ok) audioEngine.playUpgrade();
+        return ok;
+      },
+      onRestockAllForStand: (standId) => {
+        const s = game.getState().placedStands.find((st) => st.id === standId);
+        if (!s) return false;
+        const res = game.buyMissingIngredientsForStand(s.style);
+        if (res.boughtCount > 0) audioEngine.playUpgrade();
+        return res.boughtCount > 0;
+      },
+      onCollectRegister: (standId) => {
+        const cash = game.collectStandRegister(standId);
+        if (cash > 0) {
+          audioEngine.playCash();
+          hud.spawnFloatingCash(`+${formatMoney(cash)} TIPS!`, '#facc15');
+        }
+        return cash;
+      },
+      onUpgradeStand: (standId) => {
+        const ok = game.upgradeStand(standId);
+        if (ok) audioEngine.playUpgrade();
+        return ok;
+      },
+      onStartStandPlacement: (name, style, emoji) => {
+        startStandPlacement(name, style, emoji);
+      },
+    },
+    INGREDIENTS
+  );
+
   // Keyboard shortcuts
   window.addEventListener('keydown', (e) => {
     if (endingPlayer.isPlaying()) return;
-    if (modals.isTypingInInput()) return;
+    if (isTypingAnywhere()) return;
 
     if (e.code === 'Escape') {
+      if (world.stands.isPlacing()) {
+        cancelStandPlacement();
+        return;
+      }
       if (modals.isOpen()) modals.close();
+      if (cookingModal.isOpen()) cookingModal.close();
       return;
     }
 
-    if (modals.isOpen()) return;
+    if (isAnyModalOpen()) return;
+
+    if (world.stands.isPlacing()) {
+      if (e.code === 'KeyQ') {
+        world.stands.rotatePreview(Math.PI / 12);
+        return;
+      }
+      if (e.code === 'KeyR') {
+        world.stands.rotatePreview(-Math.PI / 12);
+        return;
+      }
+      if (e.code === 'KeyE' || e.code === 'Enter') {
+        confirmStandPlacement();
+        return;
+      }
+    }
 
     switch (e.code) {
       case 'KeyE':
         handleInteract(world.getNearestInteractable());
+        break;
+      case 'KeyG':
+        cookingModal.openStandCreator();
         break;
       case 'KeyF':
         performWork(1);
@@ -606,8 +829,11 @@ function bootstrap(): void {
     world,
     hud,
     modals,
+    cookingModal,
     endingPlayer,
     performWork,
+    startStandPlacement,
+    confirmStandPlacement,
     interact: () => handleInteract(world.getNearestInteractable()),
     playEnding: (id: EndingId) => triggerEndingPlayback(id),
   };
@@ -650,7 +876,7 @@ function bootstrap(): void {
     }
     lastJumpPressed = mobileInput.jump;
 
-    const paused = modals.isOpen() || endingPlayer.isPlaying();
+    const paused = isAnyModalOpen() || endingPlayer.isPlaying();
 
     // Update 3D world & render
     world.update(dt, state, game.getMoveSpeedMultiplier(), paused);
@@ -661,7 +887,7 @@ function bootstrap(): void {
       world.getNearestInteractable(),
       world.getDimension(),
       world.getSkyDropAltitude(),
-      world.getMinimapData(),
+      world.getMinimapData(state),
       game.getPassiveIncomePerSec(),
       game.hasItem('emp_zapper') || game.getDefensePower() > 0
     );

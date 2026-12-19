@@ -10,6 +10,7 @@ import {
   warningSignTexture,
   woodPlankTexture,
 } from './ProceduralTextures';
+import { buildNeighborhoodsAndLandmarks } from './NeighborhoodBuilder';
 
 export interface CollidableBox {
   minX: number;
@@ -60,7 +61,7 @@ export interface OverworldResult {
 }
 
 export function createOverworldFog(): THREE.Fog {
-  return new THREE.Fog('#9be7ff', 220, 740);
+  return new THREE.Fog('#aee4ff', 240, 820);
 }
 
 function seededRand(seed: number): () => number {
@@ -116,6 +117,12 @@ export function buildOverworld(): OverworldResult {
   const jumpPadRings: THREE.Mesh[] = [];
   const spinningProps: { mesh: THREE.Object3D; speed: number; bobAmp?: number; baseY?: number }[] = [];
   const fountainRings: THREE.Mesh[] = [];
+  const mainTrafficLights: {
+    redMat: THREE.MeshBasicMaterial;
+    yellowMat: THREE.MeshBasicMaterial;
+    greenMat: THREE.MeshBasicMaterial;
+    axisOffset: number;
+  }[] = [];
   let ufoGroup: THREE.Group | null = null;
   let rocketExhaust: THREE.Mesh | null = null;
 
@@ -198,24 +205,25 @@ export function buildOverworld(): OverworldResult {
     clouds.push({ mesh: cg, speed: 3.5 + randCloud() * 5.5, baseZ: cz });
   }
 
-  // Lighting
-  const hemiLight = new THREE.HemisphereLight('#c4f0ff', '#4b8f3b', 0.95);
+  // Lighting — warm golden sunlight, soft bounce hemisphere, crisp high-res shadows
+  const hemiLight = new THREE.HemisphereLight('#c8eaff', '#538d3e', 1.0);
   hemiLight.position.set(0, 200, 0);
   group.add(hemiLight);
 
-  const dirLight = new THREE.DirectionalLight('#fff6df', 1.35);
-  dirLight.position.set(130, 210, 70);
-  dirLight.target.position.set(0, 0, -130);
+  const dirLight = new THREE.DirectionalLight('#fff0cc', 1.55);
+  dirLight.position.set(145, 220, 85);
+  dirLight.target.position.set(0, 0, -110);
   dirLight.castShadow = true;
-  dirLight.shadow.mapSize.set(2048, 2048);
+  dirLight.shadow.mapSize.set(4096, 4096);
   dirLight.shadow.camera.near = 20;
-  dirLight.shadow.camera.far = 650;
-  const shadowSize = 240;
+  dirLight.shadow.camera.far = 680;
+  const shadowSize = 270;
   dirLight.shadow.camera.left = -shadowSize;
   dirLight.shadow.camera.right = shadowSize;
   dirLight.shadow.camera.top = shadowSize;
   dirLight.shadow.camera.bottom = -shadowSize;
-  dirLight.shadow.bias = -0.0005;
+  dirLight.shadow.bias = -0.0004;
+  dirLight.shadow.normalBias = 0.04;
   group.add(dirLight, dirLight.target);
 
   // =========================================================================
@@ -248,9 +256,17 @@ export function buildOverworld(): OverworldResult {
   }
 
   // =========================================================================
-  // 3. ROADS, SIDEWALKS, CROSSWALKS & FOUNTAIN PLAZA
+  // 3. ROADS, RAISED CURBS, SIDEWALKS, CROSSWALKS, TRAFFIC LIGHTS & FOUNTAIN
   // =========================================================================
-  const addRoadSegment = (x: number, z: number, width: number, length: number, vertical: boolean) => {
+  const roadCurbMat = new THREE.MeshStandardMaterial({ color: '#d5dde6', roughness: 0.84 });
+  const addRoadSegment = (
+    x: number,
+    z: number,
+    width: number,
+    length: number,
+    vertical: boolean,
+    withCurbs = false
+  ) => {
     const tex = cloneRepeatedTexture(roadTexture(), 1, Math.max(1, Math.round(length / 18)));
     const mesh = new THREE.Mesh(
       new THREE.PlaneGeometry(width, length),
@@ -261,19 +277,96 @@ export function buildOverworld(): OverworldResult {
     mesh.position.set(x, 0.04, z);
     mesh.receiveShadow = true;
     group.add(mesh);
+
+    if (withCurbs) {
+      const curbW = 0.5;
+      for (const side of [-1, 1]) {
+        const offset = side * (width / 2 + curbW / 2);
+        const curb = new THREE.Mesh(
+          new THREE.BoxGeometry(vertical ? curbW : length, 0.24, vertical ? length : curbW),
+          roadCurbMat
+        );
+        curb.position.set(vertical ? x + offset : x, 0.12, vertical ? z : z + offset);
+        curb.receiveShadow = true;
+        group.add(curb);
+      }
+    }
   };
 
   // Main North-South Boulevard from Starter Zone through Boomtown to Megacorp & North Pole
-  addRoadSegment(0, -145, 16, 360, true);
+  addRoadSegment(0, -145, 16, 360, true, true);
   // East-West Cross Boulevards
-  addRoadSegment(0, -55, 14, 240, false);
-  addRoadSegment(0, -125, 14, 240, false);
-  addRoadSegment(0, -195, 14, 260, false);
-  addRoadSegment(0, -265, 14, 300, false);
+  addRoadSegment(0, -55, 14, 240, false, true);
+  addRoadSegment(0, -125, 14, 240, false, true);
+  addRoadSegment(0, -195, 14, 260, false, true);
+  addRoadSegment(0, -265, 14, 300, false, true);
   // Outer Exploration Highways (East, West, South)
-  addRoadSegment(270, -55, 12, 300, false);
-  addRoadSegment(-250, -125, 12, 280, false);
-  addRoadSegment(0, 260, 12, 460, true);
+  addRoadSegment(270, -55, 12, 300, false, false);
+  addRoadSegment(-250, -125, 12, 280, false, false);
+  addRoadSegment(0, 260, 12, 460, true, false);
+
+  // Crosswalk stripes & traffic lights at major Boomtown intersections
+  const crosswalkMat = new THREE.MeshStandardMaterial({ color: '#f8fafc', roughness: 0.7 });
+  const tlPoleMat = new THREE.MeshStandardMaterial({
+    color: '#262c38',
+    metalness: 0.55,
+    roughness: 0.4,
+  });
+  const tlBoxMat = new THREE.MeshStandardMaterial({ color: '#1a1e26', roughness: 0.5 });
+
+  const addMainCrosswalk = (cx: number, cz: number, roadW: number, verticalRoad: boolean) => {
+    const stripes = 6;
+    const spacing = (roadW - 1.6) / stripes;
+    for (let i = 0; i < stripes; i++) {
+      const off = -((stripes - 1) * spacing) / 2 + i * spacing;
+      const stripe = new THREE.Mesh(
+        new THREE.PlaneGeometry(verticalRoad ? spacing * 0.56 : 3.2, verticalRoad ? 3.2 : spacing * 0.56),
+        crosswalkMat
+      );
+      stripe.rotation.x = -Math.PI / 2;
+      stripe.position.set(verticalRoad ? cx + off : cx, 0.058, verticalRoad ? cz : cz + off);
+      group.add(stripe);
+    }
+  };
+
+  const addMainTrafficLight = (x: number, z: number, rotY: number, axisOffset: number) => {
+    const tl = new THREE.Group();
+    tl.position.set(x, 0, z);
+    tl.rotation.y = rotY;
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.22, 6.8, 8), tlPoleMat);
+    pole.position.y = 3.4;
+    pole.castShadow = true;
+    const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.12, 5.2, 8), tlPoleMat);
+    arm.rotation.z = Math.PI / 2;
+    arm.position.set(2.5, 6.5, 0);
+    const box = new THREE.Mesh(new THREE.BoxGeometry(0.68, 1.8, 0.56), tlBoxMat);
+    box.position.set(4.1, 5.85, 0);
+
+    const redMat = new THREE.MeshBasicMaterial({ color: '#ff2a2a' });
+    const yellowMat = new THREE.MeshBasicMaterial({ color: '#3d320c' });
+    const greenMat = new THREE.MeshBasicMaterial({ color: '#0d3b1e' });
+
+    const r = new THREE.Mesh(new THREE.SphereGeometry(0.19, 8, 8), redMat);
+    r.position.set(4.1, 6.32, 0.25);
+    const y = new THREE.Mesh(new THREE.SphereGeometry(0.19, 8, 8), yellowMat);
+    y.position.set(4.1, 5.85, 0.25);
+    const g = new THREE.Mesh(new THREE.SphereGeometry(0.19, 8, 8), greenMat);
+    g.position.set(4.1, 5.38, 0.25);
+
+    tl.add(pole, arm, box, r, y, g);
+    group.add(tl);
+    mainTrafficLights.push({ redMat, yellowMat, greenMat, axisOffset });
+  };
+
+  for (const iz of [-55, -125, -195, -265]) {
+    addMainCrosswalk(0, iz - 9.5, 16, true);
+    addMainCrosswalk(0, iz + 9.5, 16, true);
+    addMainCrosswalk(-10.5, iz, 14, false);
+    addMainCrosswalk(10.5, iz, 14, false);
+    addMainTrafficLight(-9.5, iz + 8.5, 0, 0);
+    addMainTrafficLight(9.5, iz - 8.5, Math.PI, 0);
+    addMainTrafficLight(9.5, iz + 8.5, Math.PI / 2, 1);
+  }
 
   // Sidewalk blocks around Boomtown
   const sidewalkTex = cloneRepeatedTexture(sidewalkTexture(), 44, 44);
@@ -1297,8 +1390,8 @@ export function buildOverworld(): OverworldResult {
     attempts++;
     const tx = (randWild() - 0.5) * 1100;
     const tz = (randWild() - 0.5) * 1100;
-    // Keep Starter Zone, Boomtown core, and main highways clear
-    if (Math.abs(tx) < 165 && tz < 35 && tz > -310) continue;
+    // Keep Starter Zone, Boomtown core, suburban neighborhoods, parks, and main highways clear
+    if (tx > -205 && tx < 165 && tz < 75 && tz > -310) continue;
     if (Math.abs(tx) < 22) continue;
     if (Math.abs(tz + 55) < 18 || Math.abs(tz + 125) < 18) continue;
     // Keep special landmarks clear
@@ -1584,9 +1677,27 @@ export function buildOverworld(): OverworldResult {
   }
 
   // =========================================================================
+  // 11B. SUBURBAN NEIGHBORHOODS, 3D GRASS, PARKS, SKATE PARK & RESIDENTS
+  // =========================================================================
+  const neighborhoods = buildNeighborhoodsAndLandmarks();
+  group.add(neighborhoods.group);
+  colliders.push(...neighborhoods.colliders);
+
+  // =========================================================================
   // 12. PER-FRAME ANIMATION UPDATE
   // =========================================================================
   const update = (dt: number, time: number) => {
+    // Update suburban neighborhoods, 3D wind-swaying grass, park animations & wandering NPCs
+    neighborhoods.update(dt, time);
+
+    // Cycle Boomtown main boulevard traffic lights
+    const tlCycle = time % 12;
+    for (const tl of mainTrafficLights) {
+      const local = (tlCycle + tl.axisOffset * 6) % 12;
+      tl.greenMat.color.set(local < 4.5 ? '#22ff66' : '#0d3b1e');
+      tl.yellowMat.color.set(local >= 4.5 && local < 6.0 ? '#ffd500' : '#3d320c');
+      tl.redMat.color.set(local >= 6.0 ? '#ff2a2a' : '#421010');
+    }
     // Drift clouds gently across the sky
     for (const c of clouds) {
       c.mesh.position.x += c.speed * dt;

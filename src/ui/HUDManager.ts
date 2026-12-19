@@ -30,6 +30,13 @@ export interface MinimapData {
   goldenTicket?: { x: number; z: number } | null;
 }
 
+export interface PlacementModeCallbacks {
+  onRotateLeft: () => void;
+  onRotateRight: () => void;
+  onConfirm: () => void;
+  onCancel: () => void;
+}
+
 export interface HUDCallbacks {
   onSelectTool: (toolId: ToolId) => void;
   onWorkClick: () => void;
@@ -42,6 +49,7 @@ export interface HUDCallbacks {
   onTeleportShed: () => void;
   onToggleMobileControls: () => void;
   onEmpZap: () => void;
+  onOpenStandCreator?: () => void;
 }
 
 export function formatMoney(amount: number): string {
@@ -104,6 +112,10 @@ export class HUDManager {
   private floatingLayerEl!: HTMLDivElement;
   private toastStackEl!: HTMLDivElement;
 
+  private placementBarEl!: HTMLDivElement;
+  private placementTextEl!: HTMLDivElement;
+  private placementCallbacks: PlacementModeCallbacks | null = null;
+
   private lastMoneyText = '';
   private lastPassiveText = '';
   private lastDimension: Dimension | null = null;
@@ -159,6 +171,39 @@ export class HUDManager {
     this.syndicateAlertEl.className = 'hud-syndicate-alert';
     this.syndicateAlertEl.innerHTML = `<span>🚨</span><span>SHADOW SYNDICATE AGENTS ARE HUNTING YOU!</span>`;
     this.container.appendChild(this.syndicateAlertEl);
+
+    // Stand Placement Mode Floating Top-Center Bar
+    this.placementBarEl = document.createElement('div');
+    this.placementBarEl.className = 'hud-placement-bar';
+    this.placementBarEl.innerHTML = `
+      <div class="hud-placement-text" id="hud-placement-text">
+        📍 PLACING STAND — Walk to aim • [Q/R] Rotate • [E/Click] Place!
+      </div>
+      <div class="hud-placement-actions">
+        <button type="button" class="chunky-btn btn-sky hud-placement-btn" id="hud-place-rot-l">↺ Rotate</button>
+        <button type="button" class="chunky-btn btn-sky hud-placement-btn" id="hud-place-rot-r">↻ Rotate</button>
+        <button type="button" class="chunky-btn btn-emerald hud-placement-btn" id="hud-place-confirm">✅ Place Here</button>
+        <button type="button" class="chunky-btn btn-danger hud-placement-btn" id="hud-place-cancel">✕ Cancel</button>
+      </div>
+    `;
+    this.container.appendChild(this.placementBarEl);
+    this.placementTextEl = this.placementBarEl.querySelector('#hud-placement-text') as HTMLDivElement;
+    (this.placementBarEl.querySelector('#hud-place-rot-l') as HTMLButtonElement).addEventListener(
+      'click',
+      () => this.placementCallbacks?.onRotateLeft()
+    );
+    (this.placementBarEl.querySelector('#hud-place-rot-r') as HTMLButtonElement).addEventListener(
+      'click',
+      () => this.placementCallbacks?.onRotateRight()
+    );
+    (this.placementBarEl.querySelector('#hud-place-confirm') as HTMLButtonElement).addEventListener(
+      'click',
+      () => this.placementCallbacks?.onConfirm()
+    );
+    (this.placementBarEl.querySelector('#hud-place-cancel') as HTMLButtonElement).addEventListener(
+      'click',
+      () => this.placementCallbacks?.onCancel()
+    );
 
     // 2. Top-Left Panel
     const topLeft = document.createElement('div');
@@ -236,6 +281,11 @@ export class HUDManager {
     const quickGrid = document.createElement('div');
     quickGrid.className = 'hud-quick-grid';
 
+    const standBtn = this.makeBtn(
+      '🏪 Place Stand (G)',
+      'btn-stand hud-quick-btn hud-place-stand-btn',
+      () => this.callbacks.onOpenStandCreator?.()
+    );
     const bizBtn = this.makeBtn('🏢 Biz (B)', 'btn-emerald hud-quick-btn', () =>
       this.callbacks.onOpenBusinesses()
     );
@@ -249,6 +299,7 @@ export class HUDManager {
       this.callbacks.onTeleportShed()
     );
 
+    quickGrid.appendChild(standBtn);
     quickGrid.appendChild(bizBtn);
     quickGrid.appendChild(shopBtn);
     quickGrid.appendChild(this.endingsBtnEl);
@@ -603,6 +654,21 @@ export class HUDManager {
     ctx.fill();
     ctx.stroke();
     ctx.restore();
+  }
+
+  public setPlacementMode(
+    active: boolean,
+    standName?: string,
+    callbacks?: PlacementModeCallbacks
+  ): void {
+    this.placementCallbacks = active ? callbacks ?? null : null;
+    if (active) {
+      const label = standName ? standName : 'Custom Stand';
+      this.placementTextEl.textContent = `📍 PLACING: ${label} — Walk to aim • [Q/R] Rotate • [E/Click] Place!`;
+      this.placementBarEl.classList.add('visible');
+    } else {
+      this.placementBarEl.classList.remove('visible');
+    }
   }
 
   public spawnFloatingCash(

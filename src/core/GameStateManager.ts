@@ -9,6 +9,11 @@ import {
   SHOP_ITEM_MAP,
   TOOL_MAP,
 } from '../data/gameData';
+import {
+  INGREDIENT_MAP,
+  INGREDIENTS,
+  STAND_TEMPLATE_MAP,
+} from '../data/standData';
 import type {
   BuildingId,
   BusinessId,
@@ -16,7 +21,10 @@ import type {
   EndingDef,
   EndingId,
   GameState,
+  IngredientId,
+  PlacedStand,
   SecretPathwayId,
+  StandStyle,
   ToolId,
 } from '../types/game';
 import { clamp, formatMoney } from '../utils/format';
@@ -29,6 +37,14 @@ const AUTO_SAVE_INTERVAL_SEC = 5;
 type StateListener = (state: GameState) => void;
 type EndingListener = (ending: EndingDef) => void;
 type ToastListener = (message: string, emoji?: string) => void;
+
+function createDefaultIngredients(): Record<IngredientId, number> {
+  const stock = {} as Record<IngredientId, number>;
+  for (const ing of INGREDIENTS) {
+    stock[ing.id] = 10;
+  }
+  return stock;
+}
 
 function createDefaultState(): GameState {
   return {
@@ -70,6 +86,9 @@ function createDefaultState(): GameState {
     hasGoldenTicket: false,
     backroomsEscapes: 0,
     buildingsVisited: ['shed'],
+    placedStands: [],
+    ingredients: createDefaultIngredients(),
+    totalOrdersServed: 0,
     soundEnabled: true,
     playTimeSec: 0,
     lastSavedAt: Date.now(),
@@ -114,6 +133,15 @@ export class GameStateManager {
         buildingsVisited: Array.isArray(parsed.buildingsVisited)
           ? parsed.buildingsVisited
           : defaults.buildingsVisited,
+        placedStands: Array.isArray(parsed.placedStands) ? parsed.placedStands : [],
+        ingredients: {
+          ...defaults.ingredients,
+          ...(parsed.ingredients ?? {}),
+        },
+        totalOrdersServed:
+          typeof parsed.totalOrdersServed === 'number' && Number.isFinite(parsed.totalOrdersServed)
+            ? parsed.totalOrdersServed
+            : 0,
       };
     } catch {
       return defaults;
@@ -208,6 +236,12 @@ export class GameStateManager {
       const gained = passivePerSec * clampedDt;
       this.state.money += gained;
       this.state.lifetimeEarnings += gained;
+    }
+
+    // Trickle small tip cash into each placed stand's register
+    for (const stand of this.state.placedStands) {
+      const standRate = this.getStandPassiveIncome(stand);
+      stand.registerCash += Math.max(0.5, standRate * 0.35) * clampedDt;
     }
 
     // Decay combo after inactivity
@@ -397,6 +431,14 @@ export class GameStateManager {
     return biz.baseIncomePerSec * biz.level * milestoneMult * this.getGlobalPassiveMultiplier();
   }
 
+  public getStandPassiveIncome(stand: PlacedStand): number {
+    const template = STAND_TEMPLATE_MAP[stand.style];
+    const baseRate = Math.max(4, Math.round((template?.cost ?? 50) * 0.12));
+    const ratingMult = 0.6 + clamp(stand.rating, 1, 5) * 0.25;
+    const milestoneMult = Math.pow(1.4, Math.floor(stand.level / 5));
+    return baseRate * stand.level * ratingMult * milestoneMult * this.getGlobalPassiveMultiplier();
+  }
+
   public getPassiveIncomePerSec(): number {
     let total = 0;
 
@@ -406,6 +448,10 @@ export class GameStateManager {
 
     for (const custom of this.state.customBusinesses) {
       total += this.getCustomBusinessIncome(custom);
+    }
+
+    for (const stand of this.state.placedStands) {
+      total += this.getStandPassiveIncome(stand);
     }
 
     const globalMult = this.getGlobalPassiveMultiplier();
@@ -744,5 +790,245 @@ export class GameStateManager {
     if (reason) {
       this.emitToast(`${reason} (+${formatMoney(rounded)})`, '💰');
     }
+  }
+
+  public placeStand(
+    name: string,
+    style: StandStyle,
+    emoji: string,
+    x: number,
+    z: number,
+    rotationY: number,
+    cost: number,
+    customBusinessId?: string
+  ): PlacedStand | null {
+    const template = STAND_TEMPLATE_MAP[style];
+    if (!template) return null;
+
+    const safeCost = Math.max(0, Math.floor(Number.isFinite(cost) ? cost : template.cost));
+    if (this.state.money < safeCost) return null;
+
+    this.state.money -= safeCost;
+
+    const cleanName = name.trim().slice(0, 32) || template.defaultName;
+    const cleanEmoji = emoji.trim() || template.emoji;
+
+    const stand: PlacedStand = {
+      id: `stand_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      name: cleanName,
+      style,
+      emoji: cleanEmoji,
+      x,
+      z,
+      rotationY,
+      level: 1,
+      rating: 4.0,
+      ordersServed: 0,
+      registerCash: 0,
+      createdAt: Date.now(),
+      ...(customBusinessId ? { customBusinessId } : {}),
+    };
+
+    this.state.placedStands.push(stand);
+    this.save();
+    this.notify();
+    this.emitToast(`Opened ${stand.name}! Customers are on the way!`, stand.emoji);
+    return stand;
+  }
+
+  public getStandUpgradeCost(stand: PlacedStand): number {
+    const template = STAND_TEMPLATE_MAP[stand.style];
+    const baseCost = Math.max(40, Math.floor((template?.cost ?? 60) * 0.85));
+    return Math.floor(baseCost * Math.pow(1.65, Math.max(0, stand.level - 1)));
+  }
+
+  public upgradeStand(standId: string): boolean {
+    const stand = this.state.placedStands.find((s) => s.id === standId);
+    if (!stand) return false;
+
+    const cost = this.getStandUpgradeCost(stand);
+    if (this.state.money < cost) return false;
+
+    this.state.money -= cost;
+    stand.level += 1;
+    stand.rating = Math.min(5.0, Math.round((stand.rating + 0.1) * 10) / 10);
+
+    this.save();
+    this.notify();
+    this.emitToast(`${stand.name} upgraded to Level ${stand.level}!`, stand.emoji);
+    return true;
+  }
+
+  public buyIngredientPack(id: IngredientId): boolean {
+    const def = INGREDIENT_MAP[id];
+    if (!def) return false;
+    if (this.state.money < def.costPerPack) return false;
+
+    this.state.money -= def.costPerPack;
+    this.state.ingredients[id] = (this.state.ingredients[id] ?? 0) + def.packSize;
+
+    this.save();
+    this.notify();
+    this.emitToast(`Restocked +${def.packSize} ${def.name}!`, def.emoji);
+    return true;
+  }
+
+  public buyMissingIngredientsForStand(
+    style: StandStyle
+  ): { boughtCount: number; totalCost: number } {
+    const template = STAND_TEMPLATE_MAP[style];
+    if (!template) return { boughtCount: 0, totalCost: 0 };
+
+    const rec = template.recommendedIngredients;
+    let boughtCount = 0;
+    let totalCost = 0;
+
+    // First restock any recommended ingredient that is low (< 5 units)
+    const lowIds = rec.filter((id) => (this.state.ingredients[id] ?? 0) < 5);
+    const targetIds =
+      lowIds.length > 0
+        ? lowIds
+        : rec.filter((id) => (this.state.ingredients[id] ?? 0) < 10);
+
+    for (const id of targetIds) {
+      const def = INGREDIENT_MAP[id];
+      if (!def) continue;
+      if (this.state.money >= def.costPerPack) {
+        this.state.money -= def.costPerPack;
+        this.state.ingredients[id] = (this.state.ingredients[id] ?? 0) + def.packSize;
+        boughtCount += def.packSize;
+        totalCost += def.costPerPack;
+      }
+    }
+
+    if (boughtCount > 0) {
+      this.save();
+      this.notify();
+      this.emitToast(
+        `Restocked +${boughtCount} ingredients for ${formatMoney(totalCost)}!`,
+        '📦'
+      );
+    }
+
+    return { boughtCount, totalCost };
+  }
+
+  public completeCustomerOrder(
+    standId: string,
+    usedIngredients: IngredientId[],
+    requiredIngredients: IngredientId[],
+    baseReward: number,
+    patienceRatio: number
+  ): { accuracy: number; earned: number; tip: number; newRating: number } {
+    const stand = this.state.placedStands.find((s) => s.id === standId);
+
+    // Consume used ingredients from pantry stock
+    for (const id of usedIngredients) {
+      const current = this.state.ingredients[id] ?? 0;
+      this.state.ingredients[id] = Math.max(0, current - 1);
+    }
+
+    // Calculate multiset accuracy between used and required ingredients
+    const reqCounts = new Map<IngredientId, number>();
+    for (const id of requiredIngredients) {
+      reqCounts.set(id, (reqCounts.get(id) ?? 0) + 1);
+    }
+    const usedCounts = new Map<IngredientId, number>();
+    for (const id of usedIngredients) {
+      usedCounts.set(id, (usedCounts.get(id) ?? 0) + 1);
+    }
+
+    let matched = 0;
+    for (const [id, reqQty] of reqCounts.entries()) {
+      const usedQty = usedCounts.get(id) ?? 0;
+      matched += Math.min(reqQty, usedQty);
+    }
+
+    const extraOrWrong = Math.max(0, usedIngredients.length - matched);
+    const reqTotal = Math.max(1, requiredIngredients.length);
+    const accuracy = clamp((matched - extraOrWrong * 0.35) / reqTotal, 0, 1);
+
+    // Scale reward generously with stand level, rating, and overall economy
+    const standLevel = stand?.level ?? 1;
+    const standRating = stand?.rating ?? 4.0;
+    const levelMult = 1 + (standLevel - 1) * 0.55;
+    const ratingMult = 0.75 + clamp(standRating, 1, 5) * 0.15;
+    const economyBoost = Math.max(
+      0,
+      this.getPassiveIncomePerSec() * 3.5,
+      this.getClickPower() * 4
+    );
+    const safeBase = Math.max(10, Number.isFinite(baseReward) ? baseReward : 50);
+    const scaledBase = Math.max(safeBase * levelMult * ratingMult, safeBase + economyBoost);
+    const accuracyMult = 0.25 + accuracy * 0.95;
+
+    const earned = Math.max(5, Math.floor(scaledBase * accuracyMult));
+    const safePatience = clamp(Number.isFinite(patienceRatio) ? patienceRatio : 0.5, 0, 1);
+    let tip = 0;
+    if (accuracy >= 0.8) {
+      tip = Math.floor(earned * (0.15 + safePatience * 0.35));
+    } else if (accuracy >= 0.5) {
+      tip = Math.floor(earned * safePatience * 0.15);
+    }
+
+    // Update stand rating & order count
+    let ratingDelta = -0.2;
+    if (accuracy >= 0.95) ratingDelta = 0.15;
+    else if (accuracy >= 0.7) ratingDelta = 0.05;
+    else if (accuracy >= 0.4) ratingDelta = -0.05;
+
+    let newRating = clamp(Math.round((standRating + ratingDelta) * 10) / 10, 1.0, 5.0);
+    if (stand) {
+      stand.rating = newRating;
+      stand.ordersServed += 1;
+    }
+
+    this.state.totalOrdersServed += 1;
+    const totalPayout = earned + tip;
+    this.state.money += totalPayout;
+    this.state.lifetimeEarnings += totalPayout;
+
+    this.updateSyndicateThreatLevel();
+    this.checkWealthMilestoneEndings();
+    this.save();
+    this.notify();
+
+    if (accuracy >= 0.95) {
+      this.emitToast(
+        `Perfect order! +${formatMoney(earned)} + ${formatMoney(tip)} tip!`,
+        stand?.emoji ?? '⭐'
+      );
+    } else if (accuracy >= 0.6) {
+      this.emitToast(
+        `Order served! +${formatMoney(totalPayout)}`,
+        stand?.emoji ?? '🍽️'
+      );
+    } else {
+      this.emitToast(
+        `Order served (a bit messy) +${formatMoney(totalPayout)}`,
+        '😅'
+      );
+    }
+
+    return { accuracy, earned, tip, newRating };
+  }
+
+  public collectStandRegister(standId: string): number {
+    const stand = this.state.placedStands.find((s) => s.id === standId);
+    if (!stand) return 0;
+
+    const amount = Math.floor(stand.registerCash);
+    if (amount <= 0) return 0;
+
+    stand.registerCash = Math.max(0, stand.registerCash - amount);
+    this.state.money += amount;
+    this.state.lifetimeEarnings += amount;
+
+    this.updateSyndicateThreatLevel();
+    this.checkWealthMilestoneEndings();
+    this.save();
+    this.notify();
+    this.emitToast(`Collected ${formatMoney(amount)} from ${stand.name}!`, '💵');
+    return amount;
   }
 }

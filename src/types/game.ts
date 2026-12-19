@@ -157,6 +157,85 @@ export interface SecretPathwayDef {
   rewardCash: number;
 }
 
+export type StandStyle =
+  | 'burger'
+  | 'lemonade'
+  | 'pizza'
+  | 'taco'
+  | 'icecream'
+  | 'coffee'
+  | 'art'
+  | 'tech';
+
+export type IngredientId =
+  | 'bun'
+  | 'patty'
+  | 'cheese'
+  | 'lettuce'
+  | 'tomato'
+  | 'fries'
+  | 'lemon'
+  | 'sugar'
+  | 'berries'
+  | 'ice'
+  | 'dough'
+  | 'sauce'
+  | 'pepperoni'
+  | 'tortilla'
+  | 'guac'
+  | 'scoop'
+  | 'chocolate'
+  | 'sprinkles'
+  | 'paint'
+  | 'gadget';
+
+export interface IngredientDef {
+  id: IngredientId;
+  name: string;
+  emoji: string;
+  costPerPack: number; // buys 5 units
+  packSize: number;
+  color: string;
+}
+
+export interface RecipeDef {
+  id: string;
+  standStyle: StandStyle;
+  name: string;
+  emoji: string;
+  ingredients: IngredientId[];
+  baseReward: number;
+}
+
+export interface PlacedStand {
+  id: string;
+  name: string;
+  style: StandStyle;
+  emoji: string;
+  x: number;
+  z: number;
+  rotationY: number;
+  level: number;
+  rating: number; // 1.0 to 5.0 stars
+  ordersServed: number;
+  registerCash: number;
+  createdAt: number;
+  customBusinessId?: string;
+}
+
+export interface CustomerOrder {
+  id: string;
+  standId: string;
+  customerName: string;
+  recipeId: string;
+  itemName: string;
+  emoji: string;
+  requiredIngredients: IngredientId[];
+  reward: number;
+  patienceSec: number;
+  maxPatienceSec: number;
+}
+
 export interface SyndicateState {
   threatLevel: number; // 0 to 5
   defeatedCount: number;
@@ -184,6 +263,9 @@ export interface GameState {
   hasGoldenTicket: boolean;
   backroomsEscapes: number;
   buildingsVisited: BuildingId[];
+  placedStands: PlacedStand[];
+  ingredients: Record<IngredientId, number>;
+  totalOrdersServed: number;
   soundEnabled: boolean;
   playTimeSec: number;
   lastSavedAt: number;
@@ -203,7 +285,10 @@ export interface WorldInteractable {
     | 'golden_ticket'
     | 'backrooms_exit'
     | 'syndicate_core'
-    | 'cash_crate';
+    | 'cash_crate'
+    | 'serve_customer'
+    | 'stand_register'
+    | 'stand_restock';
   label: string;
   sublabel?: string;
   x: number;
@@ -216,6 +301,8 @@ export interface WorldInteractable {
   businessId?: BusinessId;
   pathwayId?: SecretPathwayId;
   endingId?: EndingId;
+  standId?: string;
+  orderId?: string;
 }
 
 export interface PlayerTransform {

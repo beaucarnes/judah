@@ -31,6 +31,7 @@ import {
   ROOFTOP_JUMP_PADS,
   type SecretPathwaysResult,
 } from './SecretPathways';
+import { StandSystem } from './StandSystem';
 import { PlayerController } from './PlayerController';
 import type { MinimapData } from '../ui/HUDManager';
 
@@ -50,6 +51,7 @@ export class WorldManager {
   public readonly scene: THREE.Scene;
   public readonly camera: THREE.PerspectiveCamera;
   public readonly player: PlayerController;
+  public readonly stands: StandSystem;
 
   private readonly container: HTMLElement;
   private readonly callbacks: WorldCallbacks;
@@ -111,13 +113,15 @@ export class WorldManager {
       Math.max(1, container.clientHeight || window.innerHeight);
     this.camera = new THREE.PerspectiveCamera(60, aspect, 0.2, 1600);
 
-    // Build Overworld + Secret Pathways + Shadow Syndicate
+    // Build Overworld + Secret Pathways + Shadow Syndicate + Placeable Stands
     this.overworld = buildOverworld();
     this.secretPathways = buildSecretPathways();
     this.syndicate = new SyndicateSystem();
+    this.stands = new StandSystem();
 
     this.overworld.group.add(this.secretPathways.group);
     this.overworld.group.add(this.syndicate.group);
+    this.overworld.group.add(this.stands.group);
     this.scene.add(this.overworld.group);
 
     // Combine overworld jump pads + rooftop secret pathway jump pads
@@ -378,11 +382,12 @@ export class WorldManager {
     return [];
   }
 
-  private getActiveInteractables(): WorldInteractable[] {
+  private getActiveInteractables(state?: GameState): WorldInteractable[] {
     if (this.dimension === 'overworld') {
       return [
         ...this.overworld.interactables.filter((i) => !this.collectedCrateIds.has(i.id)),
         ...this.secretPathways.interactables,
+        ...(state ? this.stands.getInteractables(state.placedStands) : []),
       ];
     }
     if (this.dimension === 'interior' && this.activeInterior) {
@@ -452,6 +457,14 @@ export class WorldManager {
     if (this.dimension === 'overworld') {
       this.overworld.update(clampedDt, this.elapsedTime);
       this.secretPathways.update(clampedDt, this.elapsedTime);
+      this.stands.syncStands(state.placedStands);
+      this.stands.update(
+        clampedDt,
+        this.elapsedTime,
+        playerVec,
+        this.player.getCameraYaw(),
+        state.placedStands
+      );
 
       if (!paused) {
         this.syndicate.update(
@@ -503,7 +516,7 @@ export class WorldManager {
     // Find nearest interactable within radius
     let nearest: WorldInteractable | null = null;
     let bestDist = Infinity;
-    for (const item of this.getActiveInteractables()) {
+    for (const item of this.getActiveInteractables(state)) {
       const dist = Math.hypot(pt.x - item.x, pt.y - item.y, pt.z - item.z);
       if (dist <= item.radius && dist < bestDist) {
         bestDist = dist;
@@ -515,7 +528,7 @@ export class WorldManager {
     this.renderer.render(this.scene, this.camera);
   }
 
-  public getMinimapData(): MinimapData {
+  public getMinimapData(state?: GameState): MinimapData {
     const pt = this.player.getTransform();
     if (this.dimension === 'backrooms') {
       return {
@@ -531,19 +544,30 @@ export class WorldManager {
       };
     }
 
+    const standMarkers = (state?.placedStands ?? []).map((s) => ({
+      id: s.id,
+      x: s.x,
+      z: s.z,
+      color: '#f97316',
+      label: s.name,
+    }));
+
     return {
       playerX: pt.x,
       playerZ: pt.z,
       playerRotY: pt.rotationY,
       worldRadius: 600,
-      buildings: this.overworld.buildings.map((b) => ({
-        id: b.id,
-        x: b.x,
-        z: b.z,
-        color: b.accentColor,
-        label: b.name,
-        isShed: b.id === 'shed',
-      })),
+      buildings: [
+        ...this.overworld.buildings.map((b) => ({
+          id: b.id,
+          x: b.x,
+          z: b.z,
+          color: b.accentColor,
+          label: b.name,
+          isShed: b.id === 'shed',
+        })),
+        ...standMarkers,
+      ],
       agents: this.dimension === 'overworld' ? this.syndicate.getActiveAgentPositions() : [],
       goldenTicket: null,
     };
